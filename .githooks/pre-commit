@@ -1,45 +1,81 @@
 #!/usr/bin/env bash
-# Committed pre-commit entrypoint. Enable once per clone/worktree with:
-#   python3 .agents/global-rules/ensure_git_hooks.py
+# The commit hook: the checks in .pre-commit-config.yaml, run over exactly what
+# the commit holds, in a temporary work tree made from a copy of the index
+# being committed, so that no file of the checkout is touched while they run.
 #
-# This avoids depending on `.git/hooks/` (which does not travel with clones
-# or Cursor/Codex/Claude worktrees). Keep this file portable — no machine-
-# specific Python paths.
+# pre-commit's own hook (what `pre-commit install` writes, and anything that
+# calls `pre-commit hook-impl`) writes every change a commit leaves out to a
+# patch, checks out the index's version of those files, runs the checks and
+# applies the patch again. Where several agents work in one checkout, each
+# commit by any of them reverted every other's uncommitted edits on disk while
+# the checks ran: on 23 November 2026 one put back, for as long as its checks
+# ran, a file another session had deleted. In a work tree that holds the index
+# and nothing else, pre-commit finds nothing unstaged and stashes nothing.
+#
+# A check that fixes what it finds, such as a formatter, fixes the copy. The
+# fix is carried back to each file of the commit whose copy in the checkout is
+# still exactly what was staged, and the commit fails, as it would under
+# pre-commit's own hook, to be made again with the fix staged; a file changed
+# again since it was staged keeps its changes, and its fix is printed instead.
+#
+# Installed once per clone, from any of its checkouts:
+#
+#     git config core.hooksPath "$(cd "$(git rev-parse --git-common-dir)/.." && pwd)/.githooks"
+#
+# Every worktree then runs this file from the clone's main checkout, so a
+# worktree cut before the file existed is checked too, and `pre-commit install`
+# refuses to put pre-commit's own hook back while core.hooksPath is set. The
+# file is global-agent-rules' templates/githooks/pre-commit, and a repository's
+# copy differs from it only in `bulk`.
 set -euo pipefail
 
-HERE="$(cd "$(dirname "$0")" && pwd)"
-ROOT="$(git rev-parse --show-toplevel)"
-cd "$ROOT"
+# The folders that hold the tree's bulk, whose files no check reads beyond
+# those a commit changes: of these only the changed files are written out.
+# Everything else is, so that a check finds whatever code or configuration it
+# reads.
+bulk=()
 
-if ! [[ -f .pre-commit-config.yaml ]]; then
-  echo "pre-commit: no .pre-commit-config.yaml in $ROOT" >&2
-  exit 0
-fi
-
-# Prefer the repo's locked Python so language:system hooks (black, custom
-# scripts) do not pick up an older Homebrew/system interpreter.
-# Never invoke `uv run` from this hook — it can create/mutate uv.lock.
-if command -v uv >/dev/null 2>&1; then
-  UV_PY="$(uv python find 3.12 2>/dev/null || uv python find 2>/dev/null || true)"
-  if [[ -n "${UV_PY}" ]]; then
-    export PATH="$(dirname "${UV_PY}"):${PATH}"
-  fi
-fi
-
-run_pre_commit() {
-  if [[ -x .venv/bin/pre-commit ]]; then
-    exec .venv/bin/pre-commit "$@"
-  fi
-  if command -v pre-commit >/dev/null 2>&1; then
-    exec pre-commit "$@"
-  fi
-  echo "pre-commit is not installed. Install it (brew install pre-commit / pipx install pre-commit)" >&2
-  echo "or sync this repo's lint/dev dependencies, then re-commit." >&2
+command -v pre-commit >/dev/null || {
+  echo "the commit hook runs pre-commit, which is not on the PATH: brew install pre-commit, or uv tool install pre-commit" >&2
   exit 1
 }
 
-run_pre_commit hook-impl \
-  --config=.pre-commit-config.yaml \
-  --hook-type=pre-commit \
-  --hook-dir="$HERE" \
-  -- "$@"
+# During a commit git names the index being committed in GIT_INDEX_FILE: the
+# checkout's own, or for `git commit <paths>` a temporary one.
+checkout=$(git rev-parse --show-toplevel)
+git_dir=$(git rev-parse --absolute-git-dir)
+index=$(git rev-parse --path-format=absolute --git-path index)
+copy=$(mktemp -d "${TMPDIR:-/tmp}/commit-check.XXXXXX")
+trap 'rm -rf "$copy"' EXIT
+trap 'exit 1' HUP INT TERM
+mkdir "$copy/tree"
+cp "$index" "$copy/index"
+export GIT_DIR="$git_dir" GIT_INDEX_FILE="$copy/index" GIT_WORK_TREE="$copy/tree"
+cd "$copy/tree"
+
+# The files left unwritten stay in the index marked skip-worktree, which tells
+# pre-commit they are not missing.
+git ls-files -z | git update-index -z --skip-worktree --stdin
+if [ ${#bulk[@]} -eq 0 ]; then
+  git ls-files -z
+else
+  git ls-files -z -- "${bulk[@]/#/:(exclude)}"
+  git diff --cached --name-only -z --diff-filter=d -- "${bulk[@]}"
+fi >"$copy/paths"
+git update-index -z --no-skip-worktree --stdin <"$copy/paths"
+git checkout-index -z -u --stdin <"$copy/paths"
+
+pre-commit run --config .pre-commit-config.yaml --hook-stage pre-commit && exit 0
+
+git diff --name-only -z >"$copy/fixed"
+while IFS= read -r -d '' path; do
+  if [ -f "$checkout/$path" ] &&
+    [ "$(git hash-object --path="$path" -- "$checkout/$path")" = "$(git rev-parse ":$path")" ]; then
+    cp "$path" "$checkout/$path"
+    echo "$path: a check's fix is in the checkout; stage it and commit again" >&2
+  else
+    echo "$path: changed since it was staged, so a check's fix is left for you to apply:" >&2
+    git --no-pager diff -- "$path" >&2
+  fi
+done <"$copy/fixed"
+exit 1
