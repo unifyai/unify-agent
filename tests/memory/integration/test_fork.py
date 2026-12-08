@@ -11,6 +11,7 @@ import hashlib
 import io
 import json
 import os
+from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -33,8 +34,17 @@ def _fresh_lane_state(monkeypatch):
     from unify.memory.integration import switch as sw
 
     # the fork's lane read afresh in this test (a lane's token is read once per process)
-    monkeypatch.setattr(sw, "_FORK", sw._Lane(sw.LIBRARY_FORK_BASE_URL, sw.LIBRARY_FORK_TOKEN_FD, sw.LIBRARY_FORK_TOKEN,
-                                              "fork", "no fork lane"))
+    monkeypatch.setattr(
+        sw,
+        "_FORK",
+        sw._Lane(
+            sw.LIBRARY_FORK_BASE_URL,
+            sw.LIBRARY_FORK_TOKEN_FD,
+            sw.LIBRARY_FORK_TOKEN,
+            "fork",
+            "no fork lane",
+        ),
+    )
     return sw
 
 
@@ -96,7 +106,8 @@ class _Pipe(io.BytesIO):
 
 class _Proc:
     """A fake fork relay: on wait, it does what the relay does with its start file (the box's argv and the fork's
-    request), running the real worker logic in-process against a scripted proxy on the box's staging bind."""
+    request), running the real worker logic in-process against a scripted proxy on the box's staging bind.
+    """
 
     def __init__(self, argv, replies, seen, **kw):
         self.argv, self.kw, self.replies, self.seen = argv, kw, list(replies), seen
@@ -448,7 +459,9 @@ def test_f1_the_request_goes_through_a_pipe_with_a_bare_environment(
     # the relay: run by path with -I, a fixed PATH, its own empty HOME and the locale names only
     assert p.argv == fork_mod.relay_argv()
     home = Path(p.kw["env"]["HOME"])
-    assert home.name == fork_mod.RELAY_HOME and Path(mv2.paths.state_dir) in home.parents
+    assert (
+        home.name == fork_mod.RELAY_HOME and Path(mv2.paths.state_dir) in home.parents
+    )
     assert p.kw["env"]["PATH"] == "/usr/bin:/bin"
     assert set(p.kw["env"]) <= {"PATH", "HOME", *fork_mod.RELAY_ENV_NAMES}
     assert p.kw["close_fds"] and p.kw["start_new_session"]
@@ -457,7 +470,9 @@ def test_f1_the_request_goes_through_a_pipe_with_a_bare_environment(
     )  # only the staging dir's lock, never a token descriptor
     blob = " ".join([*p.argv, *p.kw["env"].values(), *p.spec["argv"]])
     assert TOKEN not in blob and "18080" not in blob and "Double 21" not in blob
-    assert p.spec["argv"][-1] == "--comms"  # the relay answers the box's comms calls from the run record
+    assert (
+        p.spec["argv"][-1] == "--comms"
+    )  # the relay answers the box's comms calls from the run record
     url, headers, body = seen[0]
     assert url == BASE + "/chat/completions"
     assert (
@@ -490,7 +505,11 @@ def test_f3_nothing_flows_back_to_the_record_the_transcript_or_the_client(
     # doing alone.
     from unify.memory import writer_service
 
-    monkeypatch.setattr(writer_service, "ensure_service", lambda *a, **k: writer_service.ServiceState("off"))
+    monkeypatch.setattr(
+        writer_service,
+        "ensure_service",
+        lambda *a, **k: writer_service.ServiceState("off"),
+    )
     run, eid, src, seen, made, popen = _started(
         mv2,
         monkeypatch,
@@ -520,7 +539,10 @@ def test_f3_nothing_flows_back_to_the_record_the_transcript_or_the_client(
         "memory-state/agents/run-record.jsonl",
     }, changed
     (p,) = made
-    assert p.spec["name"].startswith("fork-") and p.spec["name"] in (mv2.home / "memory-state/agents/roster.json").read_text()
+    assert (
+        p.spec["name"].startswith("fork-")
+        and p.spec["name"] in (mv2.home / "memory-state/agents/roster.json").read_text()
+    )
     assert json.dumps(src["sent_messages"]) == client_before
     staged = fork_mod.staging_dir(mv2.paths, eid)
     assert sorted(p.name for p in staged.rglob("*") if p.is_file()) == [
@@ -599,3 +621,26 @@ def test_a_session_that_cannot_be_forked_is_recorded_never_forced(
     assert made == []
     doc = json.loads((fork_mod.staging_dir(mv2.paths, eid) / "fork.json").read_text())
     assert doc["status"] == "refused: the session's history was compressed"
+
+
+def test_a_bring_your_own_key_turn_adds_the_providers_charge_and_a_served_one_its_cost_once():
+    # on a bring-your-own-key call OpenRouter's cost is its fee alone and the provider bills the key's owner; on a
+    # call OpenRouter served itself, the provider's charge it reports repeats its cost
+    total: dict = {}
+    fw._add_usage(
+        total,
+        {
+            "cost": 0,
+            "is_byok": True,
+            "cost_details": {"upstream_inference_cost": 0.0004},
+        },
+    )
+    fw._add_usage(
+        total,
+        {
+            "cost": 0.00125,
+            "is_byok": False,
+            "cost_details": {"upstream_inference_cost": 0.00125},
+        },
+    )
+    assert total["_usd"] == Decimal("0.00165")

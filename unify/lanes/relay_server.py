@@ -49,8 +49,9 @@ selects rows by model never books another lane's calls). Each call has a ``reque
 upstream and one terminal row (``completed``, ``failed`` or ``cancelled``) under the same ``request_attempt_id``,
 written before the caller can have the whole reply (so its next call is admitted against what this one cost; a reply
 that then does not reach it adds one more row, ``cancelled``, with the same charge), in the shape
-``unify/memory/reconcile.py`` and ``unify/memory/metering.py`` read: ``account_charge`` (the provider's charge, a
-decimal string, or null), ``tokens``, ``generation_id``, ``status_code`` and a fixed ``error_type``, with what the run
+``unify/memory/reconcile.py`` and ``unify/memory/metering.py`` read: ``account_charge`` (what the call cost:
+OpenRouter's ``cost`` and, on a bring-your-own-key call, the provider's own ``upstream_inference_cost``, which ``cost``
+leaves out; a decimal string, or null), ``tokens``, ``generation_id``, ``status_code`` and a fixed ``error_type``, with what the run
 booked for it (``booked_usd``) and how (``charge_class``, :data:`CHARGE_CLASSES`). A call that failed before anything
 was sent, and one the provider refused before generating (a :data:`REJECTED_STATUSES` reply without usage), have the
 charge ``"0"``.
@@ -626,6 +627,13 @@ def bill(doc) -> dict:
             "reasoning": _count(ct.get("reasoning_tokens")),
         }
         charge = _charge(usage.get("cost"))
+        details = usage.get("cost_details")
+        if usage.get("is_byok") is True and isinstance(details, dict):
+            # a bring-your-own-key call: ``cost`` is OpenRouter's fee alone, nothing below its threshold, and the
+            # provider bills the key's owner its own charge, which on a call OpenRouter served itself repeats ``cost``
+            upstream = _charge(details.get("upstream_inference_cost"))
+            if upstream is not None:
+                charge = (charge or Decimal(0)) + upstream
         if charge is not None:
             out["charge"] = charge
     return out

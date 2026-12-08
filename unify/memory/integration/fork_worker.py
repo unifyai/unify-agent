@@ -52,7 +52,9 @@ RECORD_WAIT_S = 660.0
 RECORD_CALL_S = 60.0
 #: The longest line a relay answer may be.
 RECORD_LINE_BYTES = 1 << 20
-RECORD_DOWN = "the record is not reachable from this review now; nothing was sent or read"
+RECORD_DOWN = (
+    "the record is not reachable from this review now; nothing was sent or read"
+)
 QUOTA_BYTES = 4 * 1024 * 1024
 QUOTA_FILES = 200
 TURN_GUARD = 16
@@ -694,6 +696,19 @@ def _add_usage(total: dict, usage: dict) -> None:
         )
     except InvalidOperation:
         usd = None
+    details = usage.get("cost_details")
+    if usd is not None and usage.get("is_byok") is True and isinstance(details, dict):
+        # a bring-your-own-key call: ``cost`` is OpenRouter's fee alone, and the provider bills the key's owner its own
+        # charge, which on a call OpenRouter served itself repeats ``cost``
+        upstream = details.get("upstream_inference_cost")
+        try:
+            usd += (
+                Decimal(str(upstream))
+                if upstream is not None and not isinstance(upstream, bool)
+                else 0
+            )
+        except InvalidOperation:
+            usd = None
     total["_usd"] = (
         None
         if usd is None or total.get("_usd", Decimal(0)) is None
@@ -727,7 +742,11 @@ def comms_calls(code) -> list | None:
     for stmt in tree.body:
         if isinstance(stmt, ast.Expr):
             node = stmt.value
-        elif isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
+        elif (
+            isinstance(stmt, ast.Assign)
+            and len(stmt.targets) == 1
+            and isinstance(stmt.targets[0], ast.Name)
+        ):
             node = stmt.value
         else:
             return None
@@ -755,7 +774,12 @@ def comms_calls(code) -> list | None:
             return None
         if any(k is None for k in kw):
             return None
-        names = {"send": ("text",), "messages": ("all",), "wait": ("timeout",), "who": ()}[op]
+        names = {
+            "send": ("text",),
+            "messages": ("all",),
+            "wait": ("timeout",),
+            "who": (),
+        }[op]
         if len(pos) > len(names) or set(kw) - set(names):
             return None
         args = dict(zip(names, pos))
@@ -784,7 +808,11 @@ class Relay:
         self.n += 1
         ident = self.n
         try:
-            self.wfile.write((json.dumps({"id": ident, "op": op, "args": args}) + "\n").encode("utf-8"))
+            self.wfile.write(
+                (json.dumps({"id": ident, "op": op, "args": args}) + "\n").encode(
+                    "utf-8"
+                )
+            )
             self.wfile.flush()
         except (OSError, ValueError):
             self.down = True
@@ -827,7 +855,8 @@ class Relay:
 
 def comms_reply(call: dict, relay) -> str:
     """The tool reply to one tool call of the fork on the run record: its comms calls relayed, one answer per call
-    in order; anything else is answered :data:`TOOL_REPLY_RECORD`, and nothing of it runs."""
+    in order; anything else is answered :data:`TOOL_REPLY_RECORD`, and nothing of it runs.
+    """
     fn = (call or {}).get("function") or {}
     if fn.get("name") != "execute_code":
         return TOOL_REPLY_RECORD

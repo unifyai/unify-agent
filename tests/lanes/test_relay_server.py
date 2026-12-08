@@ -801,3 +801,24 @@ def test_a_refused_large_body_is_read_in_pieces_and_the_refusal_still_arrives(
         and sum(sizes) >= len(big) - rs.DISCARD_CHUNK
     )
     assert upstream.requests == []
+
+
+def test_a_bring_your_own_key_call_is_charged_the_providers_cost_and_a_served_one_its_cost_once():
+    # on a bring-your-own-key call OpenRouter's cost is its fee alone, nothing below its threshold, and the provider
+    # bills the key's owner; on a call OpenRouter served itself, the provider's charge it reports repeats its cost
+    byok = {
+        "usage": {
+            "cost": 0,
+            "is_byok": True,
+            "cost_details": {"upstream_inference_cost": 0.0004},
+        }
+    }
+    served = {
+        "usage": {
+            "cost": 0.00125,
+            "is_byok": False,
+            "cost_details": {"upstream_inference_cost": 0.00125},
+        }
+    }
+    assert rs.bill(byok)["charge"] == Decimal("0.0004")
+    assert rs.bill(served)["charge"] == Decimal("0.00125")

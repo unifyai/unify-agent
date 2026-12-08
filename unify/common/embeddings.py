@@ -26,6 +26,7 @@ import sqlite3
 import threading
 from contextlib import closing
 from dataclasses import dataclass
+from decimal import Decimal
 from functools import cache
 from pathlib import Path
 from typing import Any, Callable, Sequence
@@ -68,7 +69,8 @@ EMBED_HOST = "127.0.0.1"
 
 def embed_route(value: Any) -> str:
     """``UNIFY_EMBED_URL`` checked: ``http://127.0.0.1:<port>/<path>``, with no user, password, query or fragment;
-    :class:`EmbeddingRouteRefused` otherwise, naming the rule and never the value (it is where a key would go)."""
+    :class:`EmbeddingRouteRefused` otherwise, naming the rule and never the value (it is where a key would go).
+    """
     text = str(value or "").strip()
     if not text:
         raise EmbeddingRouteRefused(
@@ -130,7 +132,9 @@ def _openrouter(texts: list[str]) -> np.ndarray:
     # the embedding lane's own token when the run has one (never the key then); else the key, to a route the user set
     try:
         lane = embed_token.token()
-    except embed_token.EmbedTokenRefused as exc:  # set but unusable: no embedding, and never the key instead
+    except (
+        embed_token.EmbedTokenRefused
+    ) as exc:  # set but unusable: no embedding, and never the key instead
         raise EmbeddingRouteRefused(str(exc)) from None
     if lane is None and urlsplit(url).path.rstrip("/") == "/embed/v1/embeddings":
         # the local lane relay's embedding route, without its token: the key never goes there
@@ -144,7 +148,12 @@ def _openrouter(texts: list[str]) -> np.ndarray:
     for start in range(0, len(inputs), _OPENROUTER_BATCH):
         batch = inputs[start : start + _OPENROUTER_BATCH]
         # a request that fails after it was sent may still be billed: it is told with its cost unknown
-        row = {"model": _OPENROUTER_MODEL, "texts": len(batch), "prompt_tokens": None, "cost": None}
+        row = {
+            "model": _OPENROUTER_MODEL,
+            "texts": len(batch),
+            "prompt_tokens": None,
+            "cost": None,
+        }
         try:
             response = httpx.post(
                 url,
@@ -158,6 +167,14 @@ def _openrouter(texts: list[str]) -> np.ndarray:
             if isinstance(usage, dict):
                 row["prompt_tokens"] = usage.get("prompt_tokens")
                 row["cost"] = usage.get("cost")
+                details = usage.get("cost_details")
+                if usage.get("is_byok") is True and isinstance(details, dict):
+                    # a bring-your-own-key call: OpenRouter's cost is its fee alone and the provider bills the key's
+                    # owner its own charge, which on a call OpenRouter served itself repeats that cost
+                    upstream = details.get("upstream_inference_cost") or 0
+                    row["cost"] = str(
+                        Decimal(str(row["cost"] or 0)) + Decimal(str(upstream))
+                    )
         finally:
             _tell(row)
         data = sorted(body["data"], key=lambda item: item["index"])

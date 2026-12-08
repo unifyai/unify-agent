@@ -36,7 +36,9 @@ def endpoint(monkeypatch):
 
     def post(url, *, headers, json, timeout):
         sent.append({"url": url, "headers": headers, "json": json})
-        data = [{"index": i, "embedding": _vector(t)} for i, t in enumerate(json["input"])]
+        data = [
+            {"index": i, "embedding": _vector(t)} for i, t in enumerate(json["input"])
+        ]
         return httpx.Response(
             200,
             json={"data": data[::-1], "usage": {"prompt_tokens": 7, "cost": 0.0001}},
@@ -66,7 +68,12 @@ def test_a_request_goes_to_the_lane_with_the_provider_key(endpoint):
     assert request["json"]["model"] == "openai/text-embedding-3-small"
     assert np.allclose(np.linalg.norm(vectors, axis=1), 1.0, atol=1e-5)
     assert rows == [
-        {"model": "openai/text-embedding-3-small", "texts": 1, "prompt_tokens": 7, "cost": 0.0001},
+        {
+            "model": "openai/text-embedding-3-small",
+            "texts": 1,
+            "prompt_tokens": 7,
+            "cost": 0.0001,
+        },
     ]
 
 
@@ -85,5 +92,31 @@ def test_repeated_texts_come_from_the_cache(endpoint, monkeypatch):
     def refuse(batch: list[str]) -> np.ndarray:
         raise AssertionError(f"re-embedded {batch}")
 
-    monkeypatch.setattr(embeddings, "embedder", lambda: replace(OPENROUTER, compute=refuse))
+    monkeypatch.setattr(
+        embeddings, "embedder", lambda: replace(OPENROUTER, compute=refuse)
+    )
     assert (embed(texts) == first).all()
+
+
+def test_a_bring_your_own_key_request_costs_the_providers_charge(monkeypatch):
+    # OpenRouter's cost is then its fee alone, nothing below its threshold, and the provider bills the key's owner
+    monkeypatch.setattr(SETTINGS, "UNIFY_EMBED_URL", ROUTE)
+
+    def post(url, *, headers, json, timeout):
+        data = [
+            {"index": i, "embedding": _vector(t)} for i, t in enumerate(json["input"])
+        ]
+        usage = {
+            "prompt_tokens": 7,
+            "cost": 0,
+            "is_byok": True,
+            "cost_details": {"upstream_inference_cost": 0.0001},
+        }
+        return httpx.Response(
+            200, json={"data": data, "usage": usage}, request=httpx.Request("POST", url)
+        )
+
+    monkeypatch.setattr(embeddings.httpx, "post", post)
+    rows: list[dict] = []
+    embed(["Rotate the key that bills its owner directly."], on_call=rows.append)
+    assert [row["cost"] for row in rows] == ["0.0001"]
